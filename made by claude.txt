@@ -1,0 +1,1182 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║            RexNode VPS Management Bot                        ║
+║            Professional LXC Container Manager                ║
+║            Single File Edition                               ║
+╚══════════════════════════════════════════════════════════════╝
+"""
+
+import discord
+from discord.ext import commands, tasks
+from discord import app_commands
+import asyncio
+import subprocess
+import json
+import os
+import time
+import datetime
+import psutil
+import secrets
+import string
+import re
+from typing import Optional, Dict, List
+
+# ═══════════════════════════════════════════════════════════════
+#                       CONFIGURATION
+# ═══════════════════════════════════════════════════════════════
+
+CONFIG = {
+    "TOKEN": "YOUR_BOT_TOKEN_HERE",
+    "PREFIX": ".",
+    "ADMIN_ROLE_ID": 0,  # Admin role ID
+    "ADMIN_IDS": [],     # User IDs of admins
+    "LOG_CHANNEL_ID": 0, # Log channel ID
+    "DATA_FILE": "rexnode_data.json",
+    "DEFAULT_OS": "ubuntu",
+    "DEFAULT_OS_VERSION": "22.04",
+    "MAX_VPS_PER_USER": 1,
+    "TMATE_ENABLED": True,
+    "BRIDGE": "lxdbr0",
+    "STORAGE_POOL": "default",
+}
+
+# Color palette - Professional theme
+COLORS = {
+    "primary": 0x5865F2,    # Discord Blurple
+    "success": 0x57F287,    # Green
+    "warning": 0xFEE75C,    # Yellow
+    "danger":  0xED4245,    # Red
+    "info":    0x5865F2,
+    "dark":    0x2B2D31,
+    "gold":    0xFAA61A,
+}
+
+EMOJI = {
+    "online": "🟢", "offline": "🔴", "loading": "⏳",
+    "success": "✅", "error": "❌", "warning": "⚠️",
+    "info": "ℹ️", "vps": "🖥️", "cpu": "⚡",
+    "ram": "🧠", "disk": "💾", "ssh": "🔐",
+    "user": "👤", "admin": "👑", "share": "🤝",
+    "snapshot": "📸", "restart": "🔄", "delete": "🗑️",
+    "create": "➕", "settings": "⚙️", "stats": "📊",
+    "uptime": "⏱️", "ping": "🏓", "fire": "🔥",
+    "sparkle": "✨", "shield": "🛡️", "rocket": "🚀",
+    "lock": "🔒", "key": "🔑", "globe": "🌐",
+    "arrow": "➜", "dot": "•", "star": "⭐",
+}
+
+# ═══════════════════════════════════════════════════════════════
+#                       DATA MANAGEMENT
+# ═══════════════════════════════════════════════════════════════
+
+class DataManager:
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+        self.data = self._load()
+
+    def _load(self) -> dict:
+        if os.path.exists(self.file_path):
+            try:
+                with open(self.file_path, "r") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {
+            "vps": {},          # vps_id -> {owner, ram, cpu, disk, ssh, shared_with, created_at, name}
+            "users": {},        # user_id -> {vps_ids: []}
+            "stats": {"total_created": 0, "total_deleted": 0},
+            "settings": {"status_type": "watching", "status_name": "RexNode VPS"},
+            "thresholds": {"cpu": 90, "ram": 90, "disk": 90},
+        }
+
+    def save(self):
+        with open(self.file_path, "w") as f:
+            json.dump(self.data, f, indent=2)
+
+    def get_vps(self, vps_id: str) -> Optional[dict]:
+        return self.data["vps"].get(vps_id)
+
+    def add_vps(self, vps_id: str, vps_data: dict):
+        self.data["vps"][vps_id] = vps_data
+        uid = str(vps_data["owner"])
+        if uid not in self.data["users"]:
+            self.data["users"][uid] = {"vps_ids": []}
+        if vps_id not in self.data["users"][uid]["vps_ids"]:
+            self.data["users"][uid]["vps_ids"].append(vps_id)
+        self.data["stats"]["total_created"] += 1
+        self.save()
+
+    def remove_vps(self, vps_id: str):
+        vps = self.data["vps"].pop(vps_id, None)
+        if vps:
+            uid = str(vps["owner"])
+            if uid in self.data["users"]:
+                if vps_id in self.data["users"][uid]["vps_ids"]:
+                    self.data["users"][uid]["vps_ids"].remove(vps_id)
+            self.data["stats"]["total_deleted"] += 1
+        self.save()
+
+    def get_user_vps(self, user_id: int) -> List[str]:
+        return self.data["users"].get(str(user_id), {}).get("vps_ids", [])
+
+    def get_shared_vps(self, user_id: int) -> List[str]:
+        return [vid for vid, v in self.data["vps"].items() if user_id in v.get("shared_with", [])]
+
+data = DataManager(CONFIG["DATA_FILE"])
+
+# ═══════════════════════════════════════════════════════════════
+#                       LXC HELPER
+# ═══════════════════════════════════════════════════════════════
+
+class LXC:
+    @staticmethod
+    async def run(cmd: List[str], timeout: int = 60) -> tuple:
+        """Run a shell command async, return (rc, stdout, stderr)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return proc.returncode, stdout.decode(errors="ignore"), stderr.decode(errors="ignore")
+        except asyncio.TimeoutError:
+            return 1, "", "Command timed out"
+        except Exception as e:
+            return 1, "", str(e)
+
+    @staticmethod
+    async def create_container(name: str, ram_gb: int, cpu: int, disk_gb: int) -> tuple:
+        image = f"images:{CONFIG['DEFAULT_OS']}/{CONFIG['DEFAULT_OS_VERSION']}"
+        rc, out, err = await LXC.run(["lxc", "launch", image, name], timeout=180)
+        if rc != 0:
+            return False, err or out
+        # Apply limits
+        await LXC.run(["lxc", "config", "set", name, "limits.memory", f"{ram_gb}GB"])
+        await LXC.run(["lxc", "config", "set", name, "limits.cpu", str(cpu)])
+        await LXC.run(["lxc", "config", "device", "override", name, "root", f"size={disk_gb}GB"])
+        return True, "Created"
+
+    @staticmethod
+    async def delete_container(name: str) -> bool:
+        await LXC.run(["lxc", "stop", name, "--force"])
+        rc, _, _ = await LXC.run(["lxc", "delete", name, "--force"])
+        return rc == 0
+
+    @staticmethod
+    async def restart_container(name: str) -> bool:
+        rc, _, _ = await LXC.run(["lxc", "restart", name])
+        return rc == 0
+
+    @staticmethod
+    async def container_info(name: str) -> Optional[dict]:
+        rc, out, _ = await LXC.run(["lxc", "list", name, "--format", "json"])
+        if rc != 0:
+            return None
+        try:
+            arr = json.loads(out)
+            return arr[0] if arr else None
+        except Exception:
+            return None
+
+    @staticmethod
+    async def container_state(name: str) -> Optional[dict]:
+        info = await LXC.container_info(name)
+        return info.get("state") if info else None
+
+    @staticmethod
+    async def create_tmate_session(name: str) -> Optional[str]:
+        """Create a tmate SSH session inside the container."""
+        if not CONFIG["TMATE_ENABLED"]:
+            return None
+        # Install tmate if not present
+        await LXC.run(["lxc", "exec", name, "--", "bash", "-c",
+                       "which tmate || (apt-get update -y && apt-get install -y tmate openssh-client)"], timeout=180)
+        # Start a new tmate session
+        rc, out, err = await LXC.run(["lxc", "exec", name, "--", "bash", "-c",
+                                       "tmate -F 2>/dev/null & sleep 3; tmate display -p '#{tmate_ssh}'"],
+                                      timeout=30)
+        if rc == 0 and "ssh " in out:
+            for line in out.split("\n"):
+                if "ssh " in line and "@" in line:
+                    return line.strip()
+        return None
+
+    @staticmethod
+    async def snapshot(name: str, snap_name: str) -> bool:
+        rc, _, _ = await LXC.run(["lxc", "snapshot", name, snap_name])
+        return rc == 0
+
+    @staticmethod
+    async def list_snapshots(name: str) -> List[str]:
+        rc, out, _ = await LXC.run(["lxc", "info", name])
+        if rc != 0:
+            return []
+        snaps = []
+        in_section = False
+        for line in out.split("\n"):
+            if "Snapshots:" in line:
+                in_section = True
+                continue
+            if in_section:
+                if line.startswith("  ") or line.startswith("\t"):
+                    parts = line.strip().split()
+                    if parts:
+                        snaps.append(parts[0])
+                elif line.strip() == "":
+                    continue
+                else:
+                    break
+        return snaps
+
+    @staticmethod
+    async def restore_snapshot(name: str, snap_name: str) -> bool:
+        rc, _, _ = await LXC.run(["lxc", "restore", name, snap_name])
+        return rc == 0
+
+# ═══════════════════════════════════════════════════════════════
+#                       UTILITY HELPERS
+# ═══════════════════════════════════════════════════════════════
+
+def gen_id(length: int = 6) -> str:
+    return ''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(length))
+
+def fmt_uptime(seconds: float) -> str:
+    seconds = int(seconds)
+    d, r = divmod(seconds, 86400)
+    h, r = divmod(r, 3600)
+    m, s = divmod(r, 60)
+    parts = []
+    if d: parts.append(f"{d}d")
+    if h: parts.append(f"{h}h")
+    if m: parts.append(f"{m}m")
+    parts.append(f"{s}s")
+    return " ".join(parts)
+
+def fmt_bytes(num: float) -> str:
+    for unit in ["B","KB","MB","GB","TB"]:
+        if num < 1024.0:
+            return f"{num:.2f} {unit}"
+        num /= 1024.0
+    return f"{num:.2f} PB"
+
+def is_admin(user: discord.Member) -> bool:
+    if user.id in CONFIG["ADMIN_IDS"]:
+        return True
+    if user.guild_permissions.administrator:
+        return True
+    if CONFIG["ADMIN_ROLE_ID"] and any(r.id == CONFIG["ADMIN_ROLE_ID"] for r in user.roles):
+        return True
+    return False
+
+def make_embed(title: str, description: str = "", color: int = COLORS["primary"]) -> discord.Embed:
+    e = discord.Embed(title=title, description=description, color=color, timestamp=datetime.datetime.utcnow())
+    e.set_footer(text="RexNode • Premium VPS Hosting", icon_url="https://i.imgur.com/AfFp7pu.png")
+    return e
+
+def progress_bar(percent: float, length: int = 20) -> str:
+    filled = int(length * percent / 100)
+    return "█" * filled + "░" * (length - filled)
+
+# ═══════════════════════════════════════════════════════════════
+#                       BOT SETUP
+# ═══════════════════════════════════════════════════════════════
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(command_prefix=CONFIG["PREFIX"], intents=intents, help_command=None,
+                   case_insensitive=True)
+
+START_TIME = time.time()
+
+# ═══════════════════════════════════════════════════════════════
+#                       UI COMPONENTS
+# ═══════════════════════════════════════════════════════════════
+
+class HelpCategorySelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label="Admin Commands", value="admin", emoji="👑",
+                                 description="Server admin VPS controls"),
+            discord.SelectOption(label="User Commands", value="user", emoji="👤",
+                                 description="Basic user commands"),
+            discord.SelectOption(label="VPS Control", value="vps", emoji="🖥️",
+                                 description="Manage your containers"),
+            discord.SelectOption(label="Sharing", value="share", emoji="🤝",
+                                 description="Share VPS access"),
+            discord.SelectOption(label="System Monitor", value="system", emoji="📊",
+                                 description="System monitoring"),
+            discord.SelectOption(label="Bot Info", value="info", emoji="ℹ️",
+                                 description="Bot information"),
+        ]
+        super().__init__(placeholder="📂 Select a category...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        cat = self.values[0]
+        embed = build_help_embed(cat)
+        await interaction.response.edit_message(embed=embed, view=self.view)
+
+
+class HelpView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=120)
+        self.author_id = author_id
+        self.add_item(HelpCategorySelect())
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, emoji="✖️", row=1)
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This isn't your menu!", ephemeral=True)
+            return
+        await interaction.message.delete()
+
+
+def build_help_embed(category: str) -> discord.Embed:
+    p = CONFIG["PREFIX"]
+    cats = {
+        "admin": {
+            "title": f"{EMOJI['admin']} Admin Commands",
+            "desc": "**Restricted to administrators only**",
+            "color": COLORS["danger"],
+            "cmds": [
+                (f"{p}createvps <@user> <ram> <cpu> <disk>", "Create a new VPS for user"),
+                (f"{p}deletevps <vps_id>", "Permanently delete a VPS"),
+                (f"{p}listvps", "List all VPS on the node"),
+                (f"{p}forceunshare <vps_id> <@user>", "Force remove a share"),
+                (f"{p}set-status <type> <name>", "Set the bot's status"),
+                (f"{p}thresholds", "View alert thresholds"),
+                (f"{p}serverstats", "Detailed server statistics"),
+            ]
+        },
+        "user": {
+            "title": f"{EMOJI['user']} User Commands",
+            "desc": "**Basic commands available to everyone**",
+            "color": COLORS["primary"],
+            "cmds": [
+                (f"{p}myvps", "View your VPS dashboard"),
+                (f"{p}manage <vps_id>", "Open VPS control panel"),
+                (f"{p}ssh <vps_id>", "Generate SSH session (DM)"),
+                (f"{p}regenssh <vps_id>", "Regenerate SSH credentials"),
+                (f"{p}vpsinfo <vps_id>", "Show VPS information"),
+                (f"{p}credit", "Show bot credits"),
+            ]
+        },
+        "vps": {
+            "title": f"{EMOJI['vps']} VPS Control",
+            "desc": "**Commands for VPS management**",
+            "color": COLORS["info"],
+            "cmds": [
+                (f"{p}myvps", "List your VPS"),
+                (f"{p}vpsinfo <vps_id>", "VPS information"),
+                (f"{p}vps-stats <vps_id>", "Live statistics"),
+                (f"{p}vps-uptime <vps_id>", "VPS uptime"),
+                (f"{p}restart-vps <vps_id>", "Restart VPS"),
+                (f"{p}snapshot <vps_id> [name]", "Create snapshot"),
+                (f"{p}list-snapshots <vps_id>", "List snapshots"),
+                (f"{p}restore-snapshot <vps_id> <name>", "Restore snapshot"),
+            ]
+        },
+        "share": {
+            "title": f"{EMOJI['share']} Sharing Commands",
+            "desc": "**Share access to your VPS**",
+            "color": COLORS["gold"],
+            "cmds": [
+                (f"{p}shareadd <vps_id> <@user>", "Share VPS with user"),
+                (f"{p}shareremove <vps_id> <@user>", "Remove sharing"),
+                (f"{p}share-user @user <vps_id>", "Alternative share command"),
+                (f"{p}share-ruser @user <vps_id>", "Revoke shared access"),
+                (f"{p}manage-shared @owner <vps_id>", "Manage a shared VPS"),
+            ]
+        },
+        "system": {
+            "title": f"{EMOJI['stats']} System Monitor",
+            "desc": "**Monitor server health and performance**",
+            "color": COLORS["success"],
+            "cmds": [
+                (f"{p}serverstats", "Server statistics"),
+                (f"{p}thresholds", "View thresholds"),
+                (f"{p}set-status <type> <name>", "Set bot status (admin)"),
+                (f"{p}nodeinfo", "Show node info"),
+            ]
+        },
+        "info": {
+            "title": f"{EMOJI['info']} Bot Information",
+            "desc": "**Bot info and status**",
+            "color": COLORS["primary"],
+            "cmds": [
+                (f"{p}ping", "Check bot latency"),
+                (f"{p}uptime", "Show host uptime"),
+                (f"{p}help", "Show this help menu"),
+                (f"{p}credit", "Show bot credits"),
+            ]
+        },
+    }
+    c = cats.get(category, cats["user"])
+    embed = discord.Embed(title=c["title"], description=c["desc"], color=c["color"],
+                          timestamp=datetime.datetime.utcnow())
+    cmd_text = ""
+    for cmd, desc in c["cmds"]:
+        cmd_text += f"`{cmd}`\n{EMOJI['arrow']} *{desc}*\n\n"
+    embed.add_field(name=f"📖 Available Commands ({len(c['cmds'])})", value=cmd_text or "None", inline=False)
+    embed.set_footer(text="RexNode • Use the dropdown to switch categories", icon_url="https://i.imgur.com/AfFp7pu.png")
+    return embed
+
+
+# ───────────── VPS Manage Panel ─────────────
+
+class ManagePanel(discord.ui.View):
+    def __init__(self, vps_id: str, user_id: int):
+        super().__init__(timeout=300)
+        self.vps_id = vps_id
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        vps = data.get_vps(self.vps_id)
+        if not vps:
+            await interaction.response.send_message("VPS no longer exists.", ephemeral=True)
+            return False
+        if interaction.user.id != vps["owner"] and interaction.user.id not in vps.get("shared_with", []) \
+                and not is_admin(interaction.user):
+            await interaction.response.send_message(f"{EMOJI['error']} You don't own this VPS.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Start", style=discord.ButtonStyle.success, emoji="▶️", row=0)
+    async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await LXC.run(["lxc", "start", self.vps_id])
+        await interaction.followup.send(embed=make_embed(f"{EMOJI['success']} VPS Starting",
+                                                         f"Starting `{self.vps_id}`...", COLORS["success"]),
+                                         ephemeral=True)
+
+    @discord.ui.button(label="Stop", style=discord.ButtonStyle.secondary, emoji="⏹️", row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await LXC.run(["lxc", "stop", self.vps_id])
+        await interaction.followup.send(embed=make_embed(f"{EMOJI['success']} VPS Stopped",
+                                                         f"`{self.vps_id}` stopped.", COLORS["warning"]),
+                                         ephemeral=True)
+
+    @discord.ui.button(label="Restart", style=discord.ButtonStyle.primary, emoji="🔄", row=0)
+    async def restart_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await LXC.restart_container(self.vps_id)
+        await interaction.followup.send(embed=make_embed(f"{EMOJI['restart']} Restarted",
+                                                         f"`{self.vps_id}` restarted.", COLORS["primary"]),
+                                         ephemeral=True)
+
+    @discord.ui.button(label="SSH Session", style=discord.ButtonStyle.primary, emoji="🔐", row=1)
+    async def ssh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        ssh = await LXC.create_tmate_session(self.vps_id)
+        if ssh:
+            try:
+                await interaction.user.send(embed=make_embed(f"{EMOJI['key']} Your SSH Session",
+                                                              f"```\n{ssh}\n```\n*Session is private. Do not share!*",
+                                                              COLORS["success"]))
+                await interaction.followup.send(f"{EMOJI['success']} SSH details sent to your DMs!", ephemeral=True)
+            except discord.Forbidden:
+                await interaction.followup.send(f"{EMOJI['error']} I couldn't DM you! Enable DMs.", ephemeral=True)
+        else:
+            await interaction.followup.send(f"{EMOJI['error']} Could not create SSH session.", ephemeral=True)
+
+    @discord.ui.button(label="Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=1)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        embed = await build_stats_embed(self.vps_id)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="Snapshot", style=discord.ButtonStyle.secondary, emoji="📸", row=1)
+    async def snap_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        snap_name = f"snap-{int(time.time())}"
+        ok = await LXC.snapshot(self.vps_id, snap_name)
+        if ok:
+            await interaction.followup.send(embed=make_embed(f"{EMOJI['snapshot']} Snapshot Created",
+                                                               f"Snapshot `{snap_name}` created!", COLORS["success"]),
+                                             ephemeral=True)
+        else:
+            await interaction.followup.send(f"{EMOJI['error']} Snapshot failed.", ephemeral=True)
+
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger, emoji="🗑️", row=2)
+    async def delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        vps = data.get_vps(self.vps_id)
+        if interaction.user.id != vps["owner"] and not is_admin(interaction.user):
+            await interaction.response.send_message(f"{EMOJI['error']} Only the owner can delete.", ephemeral=True)
+            return
+        confirm_view = ConfirmView(interaction.user.id)
+        await interaction.response.send_message(
+            embed=make_embed(f"{EMOJI['warning']} Confirm Deletion",
+                             f"Are you sure you want to **permanently delete** `{self.vps_id}`?\nThis cannot be undone!",
+                             COLORS["danger"]),
+            view=confirm_view, ephemeral=True
+        )
+        await confirm_view.wait()
+        if confirm_view.value:
+            await LXC.delete_container(self.vps_id)
+            data.remove_vps(self.vps_id)
+            await interaction.followup.send(embed=make_embed(f"{EMOJI['delete']} VPS Deleted",
+                                                              f"`{self.vps_id}` has been deleted.", COLORS["danger"]),
+                                             ephemeral=True)
+
+
+class ConfirmView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=30)
+        self.value = False
+        self.author_id = author_id
+
+    async def interaction_check(self, interaction):
+        return interaction.user.id == self.author_id
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger, emoji="✅")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.value = True
+        await interaction.response.defer()
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.value = False
+        await interaction.response.defer()
+        self.stop()
+
+
+# ───────────── My VPS Dashboard ─────────────
+
+class MyVPSDropdown(discord.ui.Select):
+    def __init__(self, user_id: int, vps_ids: List[str]):
+        self.user_id = user_id
+        options = []
+        for vid in vps_ids[:25]:
+            v = data.get_vps(vid)
+            if v:
+                options.append(discord.SelectOption(
+                    label=f"VPS {vid}", value=vid,
+                    description=f"{v['ram']}GB RAM • {v['cpu']} CPU • {v['disk']}GB Disk",
+                    emoji="🖥️"
+                ))
+        if not options:
+            options = [discord.SelectOption(label="No VPS", value="none", emoji="❌")]
+        super().__init__(placeholder="🖥️ Select a VPS to manage...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.values[0] == "none":
+            await interaction.response.send_message("You don't own any VPS.", ephemeral=True)
+            return
+        vid = self.values[0]
+        embed = await build_vps_info_embed(vid)
+        view = ManagePanel(vid, interaction.user.id)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+class MyVPSView(discord.ui.View):
+    def __init__(self, user_id: int, vps_ids: List[str]):
+        super().__init__(timeout=180)
+        if vps_ids:
+            self.add_item(MyVPSDropdown(user_id, vps_ids))
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       EMBED BUILDERS
+# ═══════════════════════════════════════════════════════════════
+
+async def build_vps_info_embed(vps_id: str) -> discord.Embed:
+    vps = data.get_vps(vps_id)
+    if not vps:
+        return make_embed(f"{EMOJI['error']} VPS Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"])
+    info = await LXC.container_info(vps_id)
+    status = "Unknown"
+    ip = "N/A"
+    if info:
+        status = info.get("status", "Unknown")
+        addrs = info.get("state", {}).get("network", {}).get("eth0", {}).get("addresses", []) if info.get("state") else []
+        for a in addrs:
+            if a.get("family") == "inet":
+                ip = a.get("address", "N/A")
+                break
+    status_emoji = EMOJI["online"] if status == "Running" else EMOJI["offline"]
+    owner = await bot.fetch_user(vps["owner"]) if vps.get("owner") else None
+    e = make_embed(f"{EMOJI['vps']} VPS Information — `{vps_id}`",
+                   f"{status_emoji} **Status:** `{status}`", COLORS["primary"])
+    e.add_field(name=f"{EMOJI['user']} Owner", value=f"<@{vps['owner']}>", inline=True)
+    e.add_field(name=f"{EMOJI['globe']} IP Address", value=f"`{ip}`", inline=True)
+    e.add_field(name=f"{EMOJI['uptime']} Created", value=f"<t:{vps.get('created_at', 0)}:R>", inline=True)
+    e.add_field(name=f"{EMOJI['ram']} RAM", value=f"`{vps['ram']} GB`", inline=True)
+    e.add_field(name=f"{EMOJI['cpu']} CPU Cores", value=f"`{vps['cpu']}`", inline=True)
+    e.add_field(name=f"{EMOJI['disk']} Disk", value=f"`{vps['disk']} GB`", inline=True)
+    shared = vps.get("shared_with", [])
+    if shared:
+        e.add_field(name=f"{EMOJI['share']} Shared With", value=", ".join(f"<@{u}>" for u in shared), inline=False)
+    return e
+
+
+async def build_stats_embed(vps_id: str) -> discord.Embed:
+    vps = data.get_vps(vps_id)
+    if not vps:
+        return make_embed(f"{EMOJI['error']} Not Found", "VPS not found.", COLORS["danger"])
+    state = await LXC.container_state(vps_id)
+    if not state:
+        return make_embed(f"{EMOJI['warning']} Unavailable",
+                          f"Cannot retrieve stats. Is the VPS running?", COLORS["warning"])
+    cpu_usage = state.get("cpu", {}).get("usage", 0)
+    mem = state.get("memory", {})
+    mem_used = mem.get("usage", 0)
+    mem_total = vps["ram"] * 1024 * 1024 * 1024
+    mem_pct = (mem_used / mem_total * 100) if mem_total else 0
+    disk = state.get("disk", {}).get("root", {})
+    disk_used = disk.get("usage", 0)
+    disk_total = vps["disk"] * 1024 * 1024 * 1024
+    disk_pct = (disk_used / disk_total * 100) if disk_total else 0
+
+    e = make_embed(f"{EMOJI['stats']} Live Statistics — `{vps_id}`", "", COLORS["info"])
+    e.add_field(name=f"{EMOJI['ram']} Memory",
+                value=f"`{progress_bar(mem_pct)}` **{mem_pct:.1f}%**\n{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}",
+                inline=False)
+    e.add_field(name=f"{EMOJI['disk']} Disk",
+                value=f"`{progress_bar(disk_pct)}` **{disk_pct:.1f}%**\n{fmt_bytes(disk_used)} / {fmt_bytes(disk_total)}",
+                inline=False)
+    e.add_field(name=f"{EMOJI['cpu']} CPU Usage", value=f"`{fmt_bytes(cpu_usage)} ns`", inline=False)
+    return e
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       EVENTS
+# ═══════════════════════════════════════════════════════════════
+
+@bot.event
+async def on_ready():
+    print("╔══════════════════════════════════════════════════╗")
+    print(f"║  RexNode VPS Bot online as {bot.user}")
+    print(f"║  Servers: {len(bot.guilds)}  |  Users: {sum(g.member_count or 0 for g in bot.guilds)}")
+    print("╚══════════════════════════════════════════════════╝")
+    update_status.start()
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Missing Argument",
+                                          f"Missing: `{error.param.name}`\nUse `{CONFIG['PREFIX']}help` for syntax.",
+                                          COLORS["danger"]))
+        return
+    if isinstance(error, commands.MissingPermissions) or isinstance(error, commands.CheckFailure):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} No Permission",
+                                          "You don't have permission for this command.", COLORS["danger"]))
+        return
+    await ctx.send(embed=make_embed(f"{EMOJI['error']} Error", f"```{error}```", COLORS["danger"]))
+    print(f"Error: {error}")
+
+
+@tasks.loop(minutes=5)
+async def update_status():
+    s = data.data["settings"]
+    types = {"playing": discord.ActivityType.playing,
+             "watching": discord.ActivityType.watching,
+             "listening": discord.ActivityType.listening,
+             "competing": discord.ActivityType.competing}
+    activity = discord.Activity(type=types.get(s["status_type"], discord.ActivityType.watching),
+                                 name=s["status_name"])
+    await bot.change_presence(activity=activity)
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       GENERAL COMMANDS
+# ═══════════════════════════════════════════════════════════════
+
+@bot.command(name="help")
+async def help_cmd(ctx):
+    embed = make_embed(
+        f"{EMOJI['sparkle']} RexNode Help Center",
+        f"**Welcome to RexNode VPS Hosting!**\n"
+        f"{EMOJI['rocket']} Free LXC containers for everyone\n"
+        f"{EMOJI['shield']} Powered by professional infrastructure\n\n"
+        f"📂 **Use the dropdown below to browse commands**",
+        COLORS["primary"]
+    )
+    embed.add_field(name=f"{EMOJI['fire']} Quick Start",
+                    value=f"`{CONFIG['PREFIX']}myvps` — View your VPS\n"
+                          f"`{CONFIG['PREFIX']}manage <id>` — Control panel\n"
+                          f"`{CONFIG['PREFIX']}credit` — About RexNode", inline=False)
+    embed.add_field(name=f"{EMOJI['stats']} Statistics",
+                    value=f"**Total Created:** `{data.data['stats']['total_created']}`\n"
+                          f"**Active VPS:** `{len(data.data['vps'])}`", inline=False)
+    embed.set_thumbnail(url="https://i.imgur.com/AfFp7pu.png")
+    view = HelpView(ctx.author.id)
+    await ctx.send(embed=embed, view=view)
+
+
+@bot.command(name="ping")
+async def ping_cmd(ctx):
+    latency = round(bot.latency * 1000)
+    embed = make_embed(f"{EMOJI['ping']} Pong!", "", COLORS["success"])
+    embed.add_field(name="🌐 Gateway Latency", value=f"`{latency}ms`", inline=True)
+    embed.add_field(name="📡 Status", value="🟢 `Operational`", inline=True)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="uptime")
+async def uptime_cmd(ctx):
+    bot_up = time.time() - START_TIME
+    sys_up = time.time() - psutil.boot_time()
+    e = make_embed(f"{EMOJI['uptime']} Uptime Information", "", COLORS["info"])
+    e.add_field(name="🤖 Bot Uptime", value=f"`{fmt_uptime(bot_up)}`", inline=False)
+    e.add_field(name="🖥️ Host Uptime", value=f"`{fmt_uptime(sys_up)}`", inline=False)
+    await ctx.send(embed=e)
+
+
+@bot.command(name="credit", aliases=["credits", "about"])
+async def credit_cmd(ctx):
+    e = make_embed(f"{EMOJI['star']} RexNode Credits", "", COLORS["gold"])
+    e.add_field(name=f"{EMOJI['sparkle']} About",
+                value="**RexNode** is a free VPS hosting service\nproviding LXC containers to the community.",
+                inline=False)
+    e.add_field(name="💻 Technology",
+                value="• Python 3 + discord.py\n• LXC/LXD Containers\n• Tmate SSH Sessions\n• psutil monitoring",
+                inline=False)
+    e.add_field(name=f"{EMOJI['rocket']} Features",
+                value="✓ Free LXC containers\n✓ Easy SSH access\n✓ Snapshot support\n✓ VPS sharing\n✓ Live statistics",
+                inline=False)
+    e.set_thumbnail(url="https://i.imgur.com/AfFp7pu.png")
+    e.set_footer(text="Made with ❤️ for the community")
+    await ctx.send(embed=e)
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       ADMIN COMMANDS
+# ═══════════════════════════════════════════════════════════════
+
+@bot.command(name="createvps")
+async def createvps_cmd(ctx, user: discord.Member, ram: int, cpu: int, disk: int):
+    if not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Admin Only", "Admins only.", COLORS["danger"]))
+        return
+    if ram < 1 or cpu < 1 or disk < 1:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Invalid", "Specs must be positive.", COLORS["danger"]))
+        return
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Creating VPS",
+                                           f"Provisioning VPS for {user.mention}...\n"
+                                           f"RAM: `{ram}GB` | CPU: `{cpu}` | Disk: `{disk}GB`",
+                                           COLORS["warning"]))
+    vps_id = f"vps-{gen_id()}"
+    success, info = await LXC.create_container(vps_id, ram, cpu, disk)
+    if not success:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} Creation Failed", f"```{info}```", COLORS["danger"]))
+        return
+    data.add_vps(vps_id, {
+        "owner": user.id, "ram": ram, "cpu": cpu, "disk": disk,
+        "shared_with": [], "created_at": int(time.time()),
+        "name": vps_id, "ssh": ""
+    })
+    e = make_embed(f"{EMOJI['success']} VPS Created Successfully", "", COLORS["success"])
+    e.add_field(name="🆔 VPS ID", value=f"`{vps_id}`", inline=True)
+    e.add_field(name=f"{EMOJI['user']} Owner", value=user.mention, inline=True)
+    e.add_field(name=f"{EMOJI['ram']} RAM", value=f"`{ram} GB`", inline=True)
+    e.add_field(name=f"{EMOJI['cpu']} CPU", value=f"`{cpu} cores`", inline=True)
+    e.add_field(name=f"{EMOJI['disk']} Disk", value=f"`{disk} GB`", inline=True)
+    e.add_field(name=f"{EMOJI['globe']} OS", value=f"`{CONFIG['DEFAULT_OS']} {CONFIG['DEFAULT_OS_VERSION']}`", inline=True)
+    e.add_field(name=f"{EMOJI['info']} Get Started",
+                value=f"Use `{CONFIG['PREFIX']}myvps` or `{CONFIG['PREFIX']}manage {vps_id}`", inline=False)
+    await msg.edit(embed=e)
+    try:
+        dm = make_embed(f"{EMOJI['rocket']} Your New VPS is Ready!",
+                         f"You've been granted a free VPS on **RexNode**!", COLORS["success"])
+        dm.add_field(name="🆔 VPS ID", value=f"`{vps_id}`", inline=False)
+        dm.add_field(name="📦 Specs",
+                     value=f"RAM: `{ram} GB`\nCPU: `{cpu} cores`\nDisk: `{disk} GB`", inline=False)
+        dm.add_field(name="🚀 Next Steps",
+                     value=f"`{CONFIG['PREFIX']}manage {vps_id}` — open control panel\n"
+                           f"`{CONFIG['PREFIX']}ssh {vps_id}` — get SSH access", inline=False)
+        await user.send(embed=dm)
+    except discord.Forbidden:
+        pass
+
+
+@bot.command(name="deletevps")
+async def deletevps_cmd(ctx, vps_id: str):
+    if not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Admin Only", "Admins only.", COLORS["danger"]))
+        return
+    if not data.get_vps(vps_id):
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Deleting", f"Removing `{vps_id}`...", COLORS["warning"]))
+    await LXC.delete_container(vps_id)
+    data.remove_vps(vps_id)
+    await msg.edit(embed=make_embed(f"{EMOJI['delete']} VPS Deleted",
+                                     f"`{vps_id}` has been permanently removed.", COLORS["danger"]))
+
+
+@bot.command(name="listvps")
+async def listvps_cmd(ctx):
+    if not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Admin Only", "Admins only.", COLORS["danger"]))
+        return
+    vps_dict = data.data["vps"]
+    if not vps_dict:
+        await ctx.send(embed=make_embed(f"{EMOJI['info']} No VPS", "No VPS exist on this node.", COLORS["info"]))
+        return
+    e = make_embed(f"{EMOJI['vps']} All VPS — Total: {len(vps_dict)}", "", COLORS["primary"])
+    text = ""
+    for vid, v in list(vps_dict.items())[:25]:
+        text += f"`{vid}` • <@{v['owner']}> • `{v['ram']}GB/{v['cpu']}cpu/{v['disk']}GB`\n"
+    e.description = text
+    await ctx.send(embed=e)
+
+
+@bot.command(name="forceunshare")
+async def forceunshare_cmd(ctx, vps_id: str, user: discord.Member):
+    if not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Admin Only", "Admins only.", COLORS["danger"]))
+        return
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if user.id in vps.get("shared_with", []):
+        vps["shared_with"].remove(user.id)
+        data.save()
+        await ctx.send(embed=make_embed(f"{EMOJI['success']} Force Unshared",
+                                          f"Removed {user.mention} from `{vps_id}`.", COLORS["success"]))
+    else:
+        await ctx.send(embed=make_embed(f"{EMOJI['warning']} Not Shared",
+                                          f"{user.mention} doesn't have access.", COLORS["warning"]))
+
+
+@bot.command(name="set-status")
+async def set_status_cmd(ctx, status_type: str, *, name: str):
+    if not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Admin Only", "Admins only.", COLORS["danger"]))
+        return
+    if status_type.lower() not in ("playing", "watching", "listening", "competing"):
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Invalid Type",
+                                          "Must be: playing, watching, listening, competing", COLORS["danger"]))
+        return
+    data.data["settings"]["status_type"] = status_type.lower()
+    data.data["settings"]["status_name"] = name
+    data.save()
+    await update_status()
+    await ctx.send(embed=make_embed(f"{EMOJI['success']} Status Updated",
+                                      f"**{status_type.title()}** `{name}`", COLORS["success"]))
+
+
+@bot.command(name="thresholds")
+async def thresholds_cmd(ctx):
+    t = data.data["thresholds"]
+    e = make_embed(f"{EMOJI['settings']} Alert Thresholds", "", COLORS["info"])
+    e.add_field(name=f"{EMOJI['cpu']} CPU", value=f"`{t['cpu']}%`", inline=True)
+    e.add_field(name=f"{EMOJI['ram']} RAM", value=f"`{t['ram']}%`", inline=True)
+    e.add_field(name=f"{EMOJI['disk']} Disk", value=f"`{t['disk']}%`", inline=True)
+    await ctx.send(embed=e)
+
+
+@bot.command(name="serverstats")
+async def serverstats_cmd(ctx):
+    cpu_pct = psutil.cpu_percent(interval=1)
+    mem = psutil.virtual_memory()
+    disk = psutil.disk_usage("/")
+    e = make_embed(f"{EMOJI['stats']} Server Statistics", "", COLORS["info"])
+    e.add_field(name=f"{EMOJI['cpu']} CPU",
+                value=f"`{progress_bar(cpu_pct)}` **{cpu_pct:.1f}%**\n{psutil.cpu_count()} cores", inline=False)
+    e.add_field(name=f"{EMOJI['ram']} Memory",
+                value=f"`{progress_bar(mem.percent)}` **{mem.percent:.1f}%**\n{fmt_bytes(mem.used)} / {fmt_bytes(mem.total)}",
+                inline=False)
+    e.add_field(name=f"{EMOJI['disk']} Disk",
+                value=f"`{progress_bar(disk.percent)}` **{disk.percent:.1f}%**\n{fmt_bytes(disk.used)} / {fmt_bytes(disk.total)}",
+                inline=False)
+    e.add_field(name=f"{EMOJI['vps']} VPS Count", value=f"`{len(data.data['vps'])}`", inline=True)
+    e.add_field(name=f"{EMOJI['uptime']} Boot Time",
+                value=f"<t:{int(psutil.boot_time())}:R>", inline=True)
+    await ctx.send(embed=e)
+
+
+@bot.command(name="nodeinfo")
+async def nodeinfo_cmd(ctx):
+    e = make_embed(f"{EMOJI['globe']} Node Information", "", COLORS["primary"])
+    e.add_field(name="🖥️ Hostname", value=f"`{os.uname().nodename}`", inline=True)
+    e.add_field(name="🐧 Kernel", value=f"`{os.uname().release}`", inline=True)
+    e.add_field(name=f"{EMOJI['vps']} Active VPS", value=f"`{len(data.data['vps'])}`", inline=True)
+    e.add_field(name=f"{EMOJI['cpu']} CPU Cores", value=f"`{psutil.cpu_count()}`", inline=True)
+    e.add_field(name=f"{EMOJI['ram']} Total RAM", value=f"`{fmt_bytes(psutil.virtual_memory().total)}`", inline=True)
+    e.add_field(name=f"{EMOJI['disk']} Total Disk", value=f"`{fmt_bytes(psutil.disk_usage('/').total)}`", inline=True)
+    await ctx.send(embed=e)
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       USER COMMANDS
+# ═══════════════════════════════════════════════════════════════
+
+@bot.command(name="myvps")
+async def myvps_cmd(ctx):
+    own = data.get_user_vps(ctx.author.id)
+    shared = data.get_shared_vps(ctx.author.id)
+    if not own and not shared:
+        await ctx.send(embed=make_embed(f"{EMOJI['info']} No VPS",
+                                          f"You don't own any VPS yet.\nAsk an admin to use `{CONFIG['PREFIX']}createvps`.",
+                                          COLORS["info"]))
+        return
+    e = make_embed(f"{EMOJI['vps']} {ctx.author.display_name}'s Dashboard",
+                   "Use the dropdown below to manage your VPS", COLORS["primary"])
+    if own:
+        text = ""
+        for vid in own:
+            v = data.get_vps(vid)
+            if v:
+                text += f"{EMOJI['dot']} `{vid}` — `{v['ram']}GB/{v['cpu']}cpu/{v['disk']}GB`\n"
+        e.add_field(name=f"{EMOJI['user']} Owned VPS ({len(own)})", value=text or "None", inline=False)
+    if shared:
+        text = ""
+        for vid in shared:
+            v = data.get_vps(vid)
+            if v:
+                text += f"{EMOJI['dot']} `{vid}` — owned by <@{v['owner']}>\n"
+        e.add_field(name=f"{EMOJI['share']} Shared With You ({len(shared)})", value=text or "None", inline=False)
+    e.set_thumbnail(url=ctx.author.display_avatar.url)
+    view = MyVPSView(ctx.author.id, own + shared)
+    await ctx.send(embed=e, view=view)
+
+
+@bot.command(name="manage")
+async def manage_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and ctx.author.id not in vps.get("shared_with", []) and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied",
+                                          "You don't have access to this VPS.", COLORS["danger"]))
+        return
+    embed = await build_vps_info_embed(vps_id)
+    view = ManagePanel(vps_id, ctx.author.id)
+    await ctx.send(embed=embed, view=view)
+
+
+@bot.command(name="ssh")
+async def ssh_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and ctx.author.id not in vps.get("shared_with", []):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied", "No access.", COLORS["danger"]))
+        return
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Generating SSH",
+                                           "Creating tmate session...", COLORS["warning"]))
+    ssh = await LXC.create_tmate_session(vps_id)
+    if not ssh:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} SSH Failed",
+                                         "Could not create session. Is the VPS running?", COLORS["danger"]))
+        return
+    try:
+        await ctx.author.send(embed=make_embed(f"{EMOJI['key']} SSH Session — `{vps_id}`",
+                                                 f"```\n{ssh}\n```\n*Keep this private!*", COLORS["success"]))
+        await msg.edit(embed=make_embed(f"{EMOJI['success']} SSH Sent", "Check your DMs!", COLORS["success"]))
+    except discord.Forbidden:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} DMs Closed",
+                                         "I couldn't DM you. Enable DMs and retry.", COLORS["danger"]))
+
+
+@bot.command(name="regenssh")
+async def regenssh_cmd(ctx, vps_id: str):
+    await ssh_cmd(ctx, vps_id)
+
+
+@bot.command(name="vpsinfo")
+async def vpsinfo_cmd(ctx, vps_id: str):
+    embed = await build_vps_info_embed(vps_id)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="vps-stats")
+async def vps_stats_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and ctx.author.id not in vps.get("shared_with", []) and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied", "No access.", COLORS["danger"]))
+        return
+    embed = await build_stats_embed(vps_id)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="vps-uptime")
+async def vps_uptime_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    rc, out, _ = await LXC.run(["lxc", "exec", vps_id, "--", "uptime", "-p"])
+    text = out.strip() if rc == 0 else "Unable to retrieve uptime"
+    e = make_embed(f"{EMOJI['uptime']} VPS Uptime — `{vps_id}`", f"`{text}`", COLORS["info"])
+    e.add_field(name="📅 Created", value=f"<t:{vps.get('created_at', 0)}:R>", inline=False)
+    await ctx.send(embed=e)
+
+
+@bot.command(name="restart-vps")
+async def restart_vps_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and ctx.author.id not in vps.get("shared_with", []) and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied", "No access.", COLORS["danger"]))
+        return
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Restarting", f"`{vps_id}`...", COLORS["warning"]))
+    ok = await LXC.restart_container(vps_id)
+    if ok:
+        await msg.edit(embed=make_embed(f"{EMOJI['restart']} Restarted",
+                                         f"`{vps_id}` restarted successfully.", COLORS["success"]))
+    else:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} Failed", "Restart failed.", COLORS["danger"]))
+
+
+@bot.command(name="snapshot")
+async def snapshot_cmd(ctx, vps_id: str, snap_name: Optional[str] = None):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied", "Owner only.", COLORS["danger"]))
+        return
+    snap_name = snap_name or f"snap-{int(time.time())}"
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Creating Snapshot",
+                                           f"Creating `{snap_name}`...", COLORS["warning"]))
+    ok = await LXC.snapshot(vps_id, snap_name)
+    if ok:
+        await msg.edit(embed=make_embed(f"{EMOJI['snapshot']} Snapshot Created",
+                                         f"`{snap_name}` created on `{vps_id}`", COLORS["success"]))
+    else:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} Failed", "Snapshot failed.", COLORS["danger"]))
+
+
+@bot.command(name="list-snapshots")
+async def list_snapshots_cmd(ctx, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    snaps = await LXC.list_snapshots(vps_id)
+    if not snaps:
+        await ctx.send(embed=make_embed(f"{EMOJI['info']} No Snapshots", "None found.", COLORS["info"]))
+        return
+    text = "\n".join(f"{EMOJI['dot']} `{s}`" for s in snaps)
+    e = make_embed(f"{EMOJI['snapshot']} Snapshots — `{vps_id}`", text, COLORS["info"])
+    await ctx.send(embed=e)
+
+
+@bot.command(name="restore-snapshot")
+async def restore_snapshot_cmd(ctx, vps_id: str, snap_name: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if ctx.author.id != vps["owner"] and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} Access Denied", "Owner only.", COLORS["danger"]))
+        return
+    msg = await ctx.send(embed=make_embed(f"{EMOJI['loading']} Restoring", f"Restoring `{snap_name}`...", COLORS["warning"]))
+    ok = await LXC.restore_snapshot(vps_id, snap_name)
+    if ok:
+        await msg.edit(embed=make_embed(f"{EMOJI['success']} Restored",
+                                         f"`{vps_id}` restored to `{snap_name}`", COLORS["success"]))
+    else:
+        await msg.edit(embed=make_embed(f"{EMOJI['error']} Failed", "Restore failed.", COLORS["danger"]))
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       SHARING COMMANDS
+# ═══════════════════════════════════════════════════════════════
+
+@bot.command(name="shareadd", aliases=["share-user"])
+async def shareadd_cmd(ctx, *args):
+    if len(args) < 2:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Usage",
+                                          f"`{CONFIG['PREFIX']}shareadd <vps_id> <@user>`", COLORS["danger"]))
+        return
+    # Flexible argument order
+    vps_id, user = None, None
+    for a in args:
+        m = re.match(r"<@!?(\d+)>", a)
+        if m:
+            user = await bot.fetch_user(int(m.group(1)))
+        elif data.get_vps(a):
+            vps_id = a
+    if not vps_id or not user:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Invalid", "Provide a valid VPS ID and @user.", COLORS["danger"]))
+        return
+    vps = data.get_vps(vps_id)
+    if ctx.author.id != vps["owner"] and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} No Access", "Owner only.", COLORS["danger"]))
+        return
+    if user.id in vps.get("shared_with", []):
+        await ctx.send(embed=make_embed(f"{EMOJI['warning']} Already Shared",
+                                          f"{user.mention} already has access.", COLORS["warning"]))
+        return
+    vps.setdefault("shared_with", []).append(user.id)
+    data.save()
+    await ctx.send(embed=make_embed(f"{EMOJI['share']} Shared",
+                                      f"{user.mention} now has access to `{vps_id}`!", COLORS["success"]))
+
+
+@bot.command(name="shareremove", aliases=["share-ruser"])
+async def shareremove_cmd(ctx, *args):
+    if len(args) < 2:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Usage",
+                                          f"`{CONFIG['PREFIX']}shareremove <vps_id> <@user>`", COLORS["danger"]))
+        return
+    vps_id, user = None, None
+    for a in args:
+        m = re.match(r"<@!?(\d+)>", a)
+        if m:
+            user = await bot.fetch_user(int(m.group(1)))
+        elif data.get_vps(a):
+            vps_id = a
+    if not vps_id or not user:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Invalid", "Provide a valid VPS ID and @user.", COLORS["danger"]))
+        return
+    vps = data.get_vps(vps_id)
+    if ctx.author.id != vps["owner"] and not is_admin(ctx.author):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} No Access", "Owner only.", COLORS["danger"]))
+        return
+    if user.id not in vps.get("shared_with", []):
+        await ctx.send(embed=make_embed(f"{EMOJI['warning']} Not Shared",
+                                          f"{user.mention} doesn't have access.", COLORS["warning"]))
+        return
+    vps["shared_with"].remove(user.id)
+    data.save()
+    await ctx.send(embed=make_embed(f"{EMOJI['success']} Unshared",
+                                      f"Removed {user.mention} from `{vps_id}`.", COLORS["success"]))
+
+
+@bot.command(name="manage-shared")
+async def manage_shared_cmd(ctx, owner: discord.Member, vps_id: str):
+    vps = data.get_vps(vps_id)
+    if not vps:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Not Found", f"`{vps_id}` doesn't exist.", COLORS["danger"]))
+        return
+    if vps["owner"] != owner.id:
+        await ctx.send(embed=make_embed(f"{EMOJI['error']} Mismatch",
+                                          f"`{vps_id}` is not owned by {owner.mention}.", COLORS["danger"]))
+        return
+    if ctx.author.id not in vps.get("shared_with", []):
+        await ctx.send(embed=make_embed(f"{EMOJI['lock']} No Access", "Not shared with you.", COLORS["danger"]))
+        return
+    embed = await build_vps_info_embed(vps_id)
+    view = ManagePanel(vps_id, ctx.author.id)
+    await ctx.send(embed=embed, view=view)
+
+
+# ═══════════════════════════════════════════════════════════════
+#                       RUN BOT
+# ═══════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    if CONFIG["TOKEN"] == "YOUR_BOT_TOKEN_HERE":
+        print("⚠️  Please set your bot TOKEN in the CONFIG dict at the top of bot.py")
+    else:
+        bot.run(CONFIG["TOKEN"])
